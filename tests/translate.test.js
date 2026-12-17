@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createAppConfig, createPage } from '../src/crud.js';
 import { describeRequest, describeResponse, importCapture } from '../src/capture.js';
 import { rememberFieldLabel, translationTargets } from '../src/field-labels.js';
-import { translateFieldName, translatePageFields, requestTranslations } from '../src/translate.js';
+import { translateFieldName, translatePageFields, requestTranslations, requestCachedTranslations } from '../src/translate.js';
 import { translateTexts, translationUrl } from '../server/translator.js';
 
 const site = 'https://example.com';
@@ -129,4 +129,30 @@ test('extension calls the local proxy without Azure credentials', async () => {
     return Response.json({ translations: ['員工姓名'] });
   });
   assert.deepEqual(result, ['員工姓名']);
+});
+
+test('translation cache reuses results across management systems and only requests missing names', async () => {
+  const values = new Map();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+  } });
+  try {
+    const previousApp = createAppConfig(site);
+    previousApp.fieldTranslations = { mobilePhone: '手機' };
+    localStorage.setItem('reset.crud.apps', JSON.stringify([previousApp]));
+    const first = await requestCachedTranslations(['mobile Phone', 'employee Name'], {}, async (texts) => {
+      assert.deepEqual(texts, ['employee Name']);
+      return ['員工姓名'];
+    });
+    assert.deepEqual(first, ['手機', '員工姓名']);
+    const reused = await requestCachedTranslations(['Mobile Phone', 'Employee Name'], {}, () => assert.fail('cached terms must not call Azure'));
+    assert.deepEqual(reused, first);
+    await requestCachedTranslations(['Mobile Phone'], { refresh: true }, async () => ['行動電話']);
+    assert.deepEqual(await requestCachedTranslations(['mobile Phone'], {}, () => assert.fail('updated result must be cached')), ['行動電話']);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else delete globalThis.localStorage;
+  }
 });

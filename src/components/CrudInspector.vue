@@ -1,12 +1,12 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
 import { rememberFieldLabel } from '../field-labels.js';
-import { canIdentifyRow, isPriorityColumn } from '../table.js';
+import { canIdentifyRow } from '../table.js';
 import { OPERATIONS } from '../crud.js';
 import { setRowKey } from '../capture.js';
 import Icon from './Icon.vue';
 import FieldEditor from './FieldEditor.vue';
-import FieldTranslation from './FieldTranslation.vue';
+import ColumnSettings from './ColumnSettings.vue';
 const props = defineProps({ app: Object, page: Object, initialTab: { type: String, default: 'page' }, translationBusy: Boolean, translationState: Object });
 const emit = defineEmits(['translate']);
 const tab = ref(props.initialTab);
@@ -53,19 +53,7 @@ function moveColumn(index, direction) {
               <button class="icon-btn !size-6" title="向下移動" :disabled="index === page.columns.length - 1" @click="moveColumn(index, 1)"><Icon name="down" :size="15" /></button>
             </div>
           </div>
-          <label class="flex items-center justify-between rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700">隱藏欄位<input v-model="column.hidden" type="checkbox" class="size-4" /></label>
-          <label class="block"><span class="label">顯示名稱</span><input v-model="column.label" class="field !py-1.5" @change="rememberFieldLabel(app, column)" /></label>
-          <div v-if="column.apiInactive" class="text-xs text-slate-500">目前 API 未使用</div>
-          <div class="text-[11px] text-slate-500">API 欄位 <span class="font-mono">{{ column.key }}</span></div>
-          <label class="flex items-center justify-between gap-3 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs">
-            <div><span class="block font-semibold text-slate-700">優先查看</span><span class="mt-0.5 block text-[11px] text-slate-500">{{ isPriorityColumn(column) ? '直接顯示於主表格' : '顯示於展開的詳細資料' }}</span></div>
-            <input type="checkbox" :checked="isPriorityColumn(column)" :disabled="column.hidden" class="size-4 shrink-0" @change="column.priority = $event.target.checked" />
-          </label>
-          <details class="text-xs">
-            <summary class="cursor-pointer font-semibold text-slate-500">進階設定</summary>
-            <FieldTranslation :field="column" :busy="translationBusy" :state="translationState" @translate="emit('translate', $event)" />
-            <label class="mt-2 flex items-center justify-between rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700">顯示民國年<input v-model="column.rocYear" type="checkbox" class="size-4" /></label>
-          </details>
+          <ColumnSettings :column="column" :pages="app.pages" :page-id="page.id" :translation-busy="translationBusy" :translation-state="translationState" @rename="rememberFieldLabel(app, $event)" @translate="emit('translate', $event)" />
         </div>
       </div>
       <div v-else class="space-y-4">

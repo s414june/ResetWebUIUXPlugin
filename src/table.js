@@ -53,7 +53,7 @@ export function cellText(value, column) {
 
 // One expanded detail row can contain normal key/value pairs and one or more
 // arrays of records. Each array gets its own table with relative field paths.
-export function detailGroups(row, columns) {
+export function detailGroups(row, columns, hiddenLinks = []) {
   const fields = [];
   const arrays = new Map();
   for (const column of columns) {
@@ -73,6 +73,13 @@ export function detailGroups(row, columns) {
     const key = formatColumnPath(parts.slice(wildcard + 1));
     const nested = { ...column, key, priority: !key.includes('[]') && !['array', 'json', 'object'].includes(column.type) };
     group.columns.push(nested);
+  }
+  for (const column of hiddenLinks) {
+    const parts = pathSegments(column.key);
+    const wildcard = parts.indexOf('[]');
+    if (wildcard === -1) continue;
+    const group = arrays.get(formatColumnPath(parts.slice(0, wildcard)));
+    if (group) group.columns.push({ ...column, key: formatColumnPath(parts.slice(wildcard + 1)) });
   }
   return { fields, arrays: [...arrays.values()] };
 }

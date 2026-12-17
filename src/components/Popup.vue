@@ -80,7 +80,7 @@ async function importSelected() {
     const pageId = importCapture(app, existing ? selectedPage : app.pages[0].id, record, { mode: importMode.value });
     const id = crypto.randomUUID();
     const tabName = operation === 'list' ? (record.response?.columns.length ? 'table' : 'search') : ['delete', 'detail'].includes(operation) ? 'api' : 'form';
-    await chrome.storage.session.set({ ['reset.import.' + id]: { app, original, pageId, tabName, records: JSON.parse(JSON.stringify(capture.value.records)), record, operation, mode: importMode.value } });
+    await chrome.storage.session.set({ ['reset.import.' + id]: { app, original, pageId, tabName, record, tabId: tab.value.id, operation, mode: importMode.value } });
     if (capture.value.active) await captureCommand('stop');
     await chrome.tabs.create({ url: chrome.runtime.getURL('index.html?import=' + id) });
     window.close();
@@ -89,7 +89,11 @@ async function importSelected() {
 }
 
 async function designer(app, useSite = true) {
-  const path = 'index.html' + (app ? '?id=' + encodeURIComponent(app.id) : useSite && site.value ? '?site=' + encodeURIComponent(site.value) : '');
+  const params = new URLSearchParams();
+  if (app) params.set('id', app.id);
+  else if (useSite && site.value) params.set('site', site.value);
+  if (tab.value?.id && (!app || normalizeOrigin(app.site) === site.value)) params.set('tab', String(tab.value.id));
+  const path = 'index.html' + (params.size ? '?' + params : '');
   if (!extension) { location.href = path; return; }
   try { await chrome.tabs.create({ url: chrome.runtime.getURL(path) }); window.close(); }
   catch (err) { error.value = err.message; }

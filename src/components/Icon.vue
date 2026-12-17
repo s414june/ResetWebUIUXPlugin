@@ -17,6 +17,7 @@ const paths = {
   code: 'm8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18',
   settings: 'M4 7h16M4 17h16M9 4v6m6 4v6',
   edit: 'm4 16 12-12 4 4L8 20H4v-4',
+  grip: 'M9 5h1M14 5h1M9 12h1M14 12h1M9 19h1M14 19h1',
   save: 'M5 4h12l3 3v13H4V4h1m3 0v6h8V4M8 20v-6h8v6',
   refresh: 'M20 8a8 8 0 1 0 0 8M20 3v5h-5',
   info: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 11v5m0-8h.01',

@@ -4,10 +4,13 @@ import { changedFormValues, extractRows, fieldsForOperation, formForApi, fullUpd
 import FormFields from './FormFields.vue';
 import DataTable from './DataTable.vue';
 import Icon from './Icon.vue';
+import { detailJumpRecord, detailJumpRequest, jumpSearchValues } from '../jumps.js';
 
-const props = defineProps({ page: Object, site: String, requester: Function, preview: Boolean });
+const props = defineProps({ page: Object, pages: { type: Array, default: () => [] }, site: String, requester: Function, preview: Boolean, jumpContext: Object });
+const emit = defineEmits(['configure-field', 'reorder-field', 'jump']);
 const searchFields = computed(() => searchFieldsForApi(props.page));
-const search = ref(initialValues(searchFields.value));
+const search = ref(jumpSearchValues(props.page, searchFields.value, props.jumpContext));
+const detailJump = ref(detailJumpRequest(props.page, props.jumpContext));
 const editValues = ref({});
 const originalValues = ref({});
 const rows = ref([]);
@@ -40,7 +43,7 @@ function context(form, row) {
 }
 
 function missingRequired(fields, values, original) {
-  return fields.find((field) => !field.hidden && field.required && !hasFilledValue(values[field.key])
+  return fields.find((field) => (!field.hidden || field.readOnly) && field.required && !hasFilledValue(values[field.key])
     && (field.requiredSource === 'manual' || !original || hasFilledValue(original[field.key])));
 }
 
@@ -49,6 +52,17 @@ async function load({ preserveNotice = false } = {}) {
   listError.value = '';
   if (!preserveNotice) notice.value = '';
   if (props.preview) { rows.value = previewRows(); currentPage.value = 1; return; }
+  if (detailJump.value) {
+    loading.value = true;
+    try {
+      const api = props.page.apis.detail;
+      const result = await props.requester(api, context({}, detailJump.value.row), undefined);
+      rows.value = [detailJumpRecord(api, result, detailJump.value)];
+      currentPage.value = 1;
+    } catch (err) { listError.value = err.message; }
+    finally { loading.value = false; }
+    return;
+  }
   const missing = missingRequired(searchFields.value, search.value);
   if (missing) { listError.value = '請填寫「' + missing.label + '」'; return; }
   if (!props.page.apis.list.enabled) return;
@@ -64,6 +78,11 @@ async function load({ preserveNotice = false } = {}) {
 
 function resetSearch() {
   search.value = initialValues(searchFields.value);
+  queryList();
+}
+function queryList() {
+  if (loading.value) return;
+  detailJump.value = null;
   load();
 }
 async function openDialog(mode, row = null) {
@@ -96,13 +115,26 @@ async function openDialog(mode, row = null) {
 function closeDialog() {
   if (!saving.value && !loadingDetail.value) { dialog.value = ''; dialogError.value = ''; }
 }
+function configureField(kind, id) {
+  if (props.preview) emit('configure-field', { kind, id });
+}
+function reorderField(kind, order) {
+  if (props.preview) emit('reorder-field', { kind, ...order });
+}
+function jumpTo(choice) {
+  if (props.preview) notice.value = '預覽：跳轉至 ' + choice.label;
+  else emit('jump', choice);
+}
 async function mutate() {
   if (saving.value || loadingDetail.value || detailFailed.value) return;
   const operation = dialog.value;
   dialogError.value = '';
   if (operation !== 'delete') {
     const missing = missingRequired(activeFields.value, editValues.value, ['update', 'replace'].includes(operation) ? originalValues.value : null);
-    if (missing) { dialogError.value = '請填寫「' + missing.label + '」'; return; }
+    if (missing) {
+      dialogError.value = missing.readOnly ? '「' + missing.label + '」不可修改且目前沒有值，請確認欄位預設值或原始資料。' : '請填寫「' + missing.label + '」';
+      return;
+    }
   }
   const labels = { create: '新增', replace: '完整修改', update: '部分修改', delete: '刪除' };
   if (props.preview) {
@@ -132,6 +164,10 @@ async function mutate() {
     await props.requester(api, requestContext, body);
     dialog.value = '';
     notice.value = labels[operation] + '成功';
+    if (operation === 'delete' && detailJump.value) {
+      detailJump.value = null;
+      rows.value = [];
+    }
     await load({ preserveNotice: true });
   } catch (err) { dialogError.value = err.message; }
   finally { saving.value = false; }
@@ -139,6 +175,14 @@ async function mutate() {
 watch(pageSize, () => currentPage.value = 1);
 watch(() => props.page.previewRows, () => { if (props.preview) { rows.value = previewRows(); currentPage.value = 1; } });
 watch(() => JSON.stringify(searchFields.value), () => { if (props.preview) search.value = initialValues(searchFields.value); });
+watch(() => props.preview ? JSON.stringify(activeFields.value.map((field) => ({
+  id: field.id, type: field.type, dataPath: field.dataPath, defaultValue: field.defaultValue, readOnly: field.readOnly,
+})).sort((a, b) => String(a.id).localeCompare(String(b.id)))) : '', () => {
+  if (props.preview && dialog.value && dialog.value !== 'delete') {
+    editValues.value = initialValues(activeFields.value, currentRow.value);
+    originalValues.value = JSON.parse(JSON.stringify(editValues.value));
+  }
+});
 onMounted(() => load());
 </script>
 <template>
@@ -147,11 +191,15 @@ onMounted(() => load());
       <div class="min-w-0">
         <h1 class="truncate text-2xl font-bold tracking-tight text-slate-900">{{ page.name }}</h1>
       </div>
-      <button v-if="page.apis.create.enabled" class="btn btn-primary" :disabled="busy" @click="openDialog('create')"><Icon name="plus" :size="18" /> 新增資料</button>
+      <div class="flex flex-wrap items-center gap-2">
+        <button v-if="preview && !rows.length && page.apis.replace.enabled" class="btn btn-secondary" @click="openDialog('replace')"><Icon name="edit" :size="16" /> 完整修改預覽</button>
+        <button v-if="preview && !rows.length && page.apis.update.enabled" class="btn btn-secondary" @click="openDialog('update')"><Icon name="edit" :size="16" /> 部分修改預覽</button>
+        <button v-if="page.apis.create.enabled" class="btn btn-primary" :disabled="busy" @click="openDialog('create')"><Icon name="plus" :size="18" /> 新增資料</button>
+      </div>
     </div>
-    <form v-if="page.apis.list.enabled || preview" class="panel p-4 sm:p-5" @submit.prevent="() => load()">
+    <form v-if="page.apis.list.enabled || preview" class="panel p-4 sm:p-5" @submit.prevent="queryList">
       <div class="mb-4 flex items-center gap-2"><Icon name="search" :size="18" class="text-primary" /><h2 class="font-bold text-slate-800">查詢條件</h2></div>
-      <FormFields :fields="searchFields" :values="search" :disabled="busy" search @change="(key, value) => search[key] = value" />
+      <FormFields :fields="searchFields" :values="search" :disabled="busy" :preview="preview" search @change="(key, value) => search[key] = value" @configure-field="configureField('search', $event)" @reorder-field="reorderField('search', $event)" />
       <div class="mt-4 flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
         <button type="button" class="btn btn-secondary" :disabled="busy" @click="resetSearch"><Icon name="refresh" :size="15" /> 重設條件</button>
         <button type="submit" class="btn btn-primary" :disabled="busy"><Icon name="search" :size="16" /> {{ loading ? '查詢中…' : '查詢' }}</button>
@@ -162,9 +210,9 @@ onMounted(() => load());
     <section class="panel overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div class="flex items-center gap-2"><Icon name="table" class="text-slate-500" :size="18" /><h2 class="font-bold">資料列表</h2><span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">{{ count }} 筆</span></div>
-        <button v-if="page.apis.list.enabled || preview" class="btn btn-ghost !px-2 !py-1.5" :disabled="busy" @click="() => load()"><Icon name="refresh" :size="16" /> 重新整理</button>
+        <button v-if="page.apis.list.enabled || detailJump || preview" class="btn btn-ghost !px-2 !py-1.5" :disabled="busy" @click="() => load()"><Icon name="refresh" :size="16" /> 重新整理</button>
       </div>
-      <DataTable :columns="page.columns" :rows="visibleRows" :editable="page.apis.update.enabled" :replaceable="page.apis.replace.enabled" :deletable="page.apis.delete.enabled" :disabled="busy" :empty-message="loading ? '載入中…' : !page.columns.length ? '尚未匯入表格欄位' : preview ? '本次偵測沒有回傳可預覽的資料' : !page.apis.list.enabled ? '尚未設定查詢 API' : '查無資料'" @edit="openDialog('update', $event)" @replace="openDialog('replace', $event)" @delete="openDialog('delete', $event)" />
+      <DataTable :columns="page.columns" :rows="visibleRows" :pages="pages" :editable="page.apis.update.enabled" :replaceable="page.apis.replace.enabled" :deletable="page.apis.delete.enabled" :disabled="busy" :preview="preview" :empty-message="loading ? '載入中…' : !page.columns.length ? '尚未匯入表格欄位' : preview ? '本次偵測沒有回傳可預覽的資料' : !page.apis.list.enabled && !detailJump ? '尚未設定查詢 API' : '查無資料'" @edit="openDialog('update', $event)" @replace="openDialog('replace', $event)" @delete="openDialog('delete', $event)" @configure-field="configureField('table', $event)" @reorder-field="reorderField('table', $event)" @jump="jumpTo" />
       <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs text-slate-500">
         <label class="flex items-center gap-2">每頁筆數<select v-model.number="pageSize" class="rounded-md border border-slate-200 bg-white px-2 py-1.5 text-slate-700"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
         <div class="flex items-center gap-3">
@@ -186,7 +234,7 @@ onMounted(() => load());
             <div v-if="dialogError" role="alert" class="rounded-lg bg-red-50 p-3 text-sm whitespace-pre-wrap break-words text-danger">{{ dialogError }}</div>
             <div v-if="dialog === 'delete'" class="flex items-start gap-3 text-sm leading-6 text-slate-700"><span class="flex size-9 shrink-0 items-center justify-center rounded-full bg-red-50 text-danger"><Icon name="trash" /></span><div>確定要刪除資料 <strong>{{ readPath(currentRow, page.rowKey) }}</strong>？<p class="text-xs text-slate-500">此操作將送出刪除 API。</p></div></div>
             <p v-else-if="loadingDetail" class="text-sm text-slate-500">載入詳細資料…</p>
-            <FormFields v-else-if="!detailFailed" :fields="activeFields" :values="editValues" :original-values="['update', 'replace'].includes(dialog) ? originalValues : null" :disabled="saving" @change="(key, value) => editValues[key] = value" />
+            <FormFields v-else-if="!detailFailed" :fields="activeFields" :values="editValues" :original-values="['update', 'replace'].includes(dialog) ? originalValues : null" :disabled="saving" :preview="preview" @change="(key, value) => editValues[key] = value" @configure-field="configureField('form', $event)" @reorder-field="reorderField('form', $event)" />
           </div>
           <div class="flex justify-end gap-2 border-t border-slate-100 px-5 py-4">
             <button type="button" class="btn btn-secondary" :disabled="saving || loadingDetail" @click="closeDialog">取消</button>

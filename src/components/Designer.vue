@@ -1,13 +1,17 @@
 <script setup>
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue';
-import { createAppConfig, createPage, findAppForSite, getApps, normalizeOrigin, updateApps, upsertAppForSite, validateApp } from '../crud.js';
-import { seedFieldLabels } from '../field-labels.js';
+import { computed, nextTick, onMounted, onBeforeUnmount, ref } from 'vue';
+import { createAppConfig, createPage, findAppForSite, getApps, moveFieldById, normalizeOrigin, updateApps, upsertAppForSite, validateApp } from '../crud.js';
+import { rememberFieldLabel, seedFieldLabels } from '../field-labels.js';
+import { canIdentifyRow } from '../table.js';
 import { captureOperation, captureOperationLabel, importCapture } from '../capture.js';
 import { translateFieldName, translatePageFields } from '../translate.js';
 import Brand from './Brand.vue';
 import Icon from './Icon.vue';
 import CrudView from './CrudView.vue';
 import CrudInspector from './CrudInspector.vue';
+import CapturePanel from './CapturePanel.vue';
+import ColumnSettings from './ColumnSettings.vue';
+import FieldEditor from './FieldEditor.vue';
 const params = new URLSearchParams(location.search);
 const requestedSite = normalizeOrigin(params.get('site') || '');
 const apps = ref([]);
@@ -24,12 +28,16 @@ const fieldTranslationState = ref(null);
 const initialInspectorTab = ref('page');
 const capturedRecords = ref([]);
 const extraCaptureId = ref('');
-const extraImportMode = ref('merge');
-const showImport = ref(false);
-const extraCapture = computed(() => capturedRecords.value.find((item) => item.id === extraCaptureId.value));
-watch(extraCaptureId, () => { extraImportMode.value = 'merge'; });
+const sourceTabId = ref(Number(params.get('tab')) || null);
+const previewField = ref(null);
+const fieldDialog = ref(null);
+let fieldTrigger = null;
 
 const page = computed(() => draft.value.pages[selectedIndex.value]);
+const responseColumns = computed(() => page.value.columns.filter(canIdentifyRow));
+const fieldCollections = computed(() => ({ search: page.value.searchFields, table: page.value.columns, form: page.value.formFields }));
+const editingField = computed(() => previewField.value
+  ? fieldCollections.value[previewField.value.kind]?.find((field) => field.id === previewField.value.id) : null);
 const dirty = computed(() => JSON.stringify(draft.value) !== baseline.value);
 const saved = computed(() => apps.value.some((app) => app.id === draft.value.id));
 const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -41,12 +49,13 @@ function selectApp(app, force = false) {
   baseline.value = JSON.stringify(draft.value);
   selectedIndex.value = 0;
   capturedRecords.value = [];
-  showImport.value = false;
+  extraCaptureId.value = '';
   initialInspectorTab.value = 'page';
   error.value = '';
   message.value = '';
   translationNotice.value = '';
   fieldTranslationState.value = null;
+  previewField.value = null;
   return true;
 }
 function setAppUrl(id) {
@@ -61,7 +70,14 @@ function switchApp(event) {
     event.target.value = saved.value ? draft.value.id : '';
     return;
   }
+  sourceTabId.value = null;
+  params.delete('tab');
   setAppUrl(app.id);
+}
+function setSourceTab(id) {
+  sourceTabId.value = id;
+  params.set('tab', String(id));
+  history.replaceState(null, '', '?' + params.toString());
 }
 onMounted(async () => {
   window.addEventListener('beforeunload', preventUnload);
@@ -82,7 +98,8 @@ onMounted(async () => {
         selectedIndex.value = Math.max(0, imported.app.pages.findIndex((item) => item.id === imported.pageId));
         initialInspectorTab.value = imported.tabName;
         capturedRecords.value = imported.records || [imported.record].filter(Boolean);
-        extraCaptureId.value = capturedRecords.value.find((item) => item.id !== imported.record?.id)?.id || capturedRecords.value[0]?.id || '';
+        extraCaptureId.value = imported.record?.id || capturedRecords.value[0]?.id || '';
+        sourceTabId.value = imported.tabId || sourceTabId.value;
         message.value = 'API 已匯入，請調整各欄位的顯示名稱後儲存。';
         void translateCurrentPage();
         return;
@@ -100,14 +117,12 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', preventUnload))
 function preventUnload(event) {
   if (dirty.value) { event.preventDefault(); event.returnValue = ''; }
 }
-function importAnother() {
-  if (!extraCapture.value || translating.value) return;
-  const operation = captureOperation(extraCapture.value);
-  importCapture(draft.value, page.value.id, extraCapture.value, { mode: extraImportMode.value });
-  initialInspectorTab.value = operation === 'list' ? (extraCapture.value.response?.columns.length ? 'table' : 'search') : ['delete', 'detail'].includes(operation) ? 'api' : 'form';
-  message.value = '已' + (extraImportMode.value === 'merge' ? '合併' : '取代') + ' ' + captureOperationLabel(extraCapture.value) + ' API，可調整欄位名稱。';
-  showImport.value = false;
-  extraImportMode.value = 'merge';
+function importAnother({ record, mode }) {
+  if (!record || translating.value || saving.value) return;
+  const operation = captureOperation(record);
+  importCapture(draft.value, page.value.id, record, { mode });
+  initialInspectorTab.value = operation === 'list' ? (record.response?.columns.length ? 'table' : 'search') : ['delete', 'detail'].includes(operation) ? 'api' : 'form';
+  message.value = '已' + (mode === 'merge' ? '合併' : '取代') + ' ' + captureOperationLabel(record) + ' API，可調整欄位名稱。';
   void translateCurrentPage();
 }
 async function translateCurrentPage() {
@@ -144,6 +159,24 @@ function choosePage(index) {
   selectedIndex.value = index;
   initialInspectorTab.value = 'page';
   translationNotice.value = '';
+  previewField.value = null;
+}
+async function openPreviewField({ kind, id }) {
+  if (!fieldCollections.value[kind]?.some((field) => field.id === id)) return;
+  fieldTrigger = document.activeElement;
+  previewField.value = { kind, id };
+  await nextTick();
+  fieldDialog.value?.focus();
+}
+async function closePreviewField() {
+  previewField.value = null;
+  await nextTick();
+  if (fieldTrigger?.isConnected) fieldTrigger.focus();
+  fieldTrigger = null;
+}
+function reorderPreviewField({ kind, from, to }) {
+  const fields = fieldCollections.value[kind];
+  if (fields) moveFieldById(fields, from, to);
 }
 function addPage() {
   draft.value.pages.push(createPage(draft.value.pages));
@@ -229,26 +262,33 @@ async function save() {
               <label><span class="label">目標網站（自動偵測）</span><input :value="draft.site" class="field !bg-slate-50 text-slate-600" readonly placeholder="請從目標網站開啟 Reset" /></label>
             </div>
           </div>
-          <div v-if="capturedRecords.length" class="panel mb-4 p-3">
-            <div class="flex items-center justify-between gap-2"><div><div class="text-sm font-semibold text-slate-800">本次偵測的 API（{{ capturedRecords.length }} 個）</div><p class="muted">可繼續匯入目前頁面的其他操作。</p></div><button class="btn btn-secondary" @click="showImport = !showImport"><Icon name="plus" :size="16" /> 再匯入 API</button></div>
-            <div v-if="showImport" class="mt-3 grid grid-cols-1 items-end gap-2 border-t border-slate-100 pt-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-              <label class="min-w-0"><span class="label">選擇 API</span><select v-model="extraCaptureId" class="field"><option v-for="record in capturedRecords" :key="record.id" :value="record.id">{{ record.method }} {{ record.path }}{{ record.query.length ? ' ? ' + record.query.slice(0, 5).map(field => field.segments[0]).join('、') : '' }}</option></select></label>
-              <label><span class="label">匯入方式</span><select v-model="extraImportMode" class="field"><option value="merge">合併</option><option value="replace">取代</option></select></label>
-              <span v-if="extraCapture" class="text-xs font-semibold text-primary">自動辨識：{{ captureOperationLabel(extraCapture) }}</span>
-              <button class="btn btn-primary" :disabled="!extraCapture || translating || saving" @click="importAnother">匯入目前頁面</button>
-            </div>
-          </div>
+          <CapturePanel v-if="draft.site" :key="draft.site" :site="draft.site" :source-tab-id="sourceTabId" :initial-records="capturedRecords" :initial-selected-id="extraCaptureId" :busy="saving || translating" @source-tab="setSourceTab" @import="importAnother" />
           <div v-if="message" role="status" class="mb-4 flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-success"><Icon name="check" :size="16" />{{ message }}</div>
           <div v-if="error" role="alert" class="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-danger">{{ error }}</div>
           <div v-if="translationNotice" role="status" class="mb-4 rounded-lg border p-3 text-sm" :class="translationFailed ? 'border-amber-200 bg-amber-50 text-warning' : 'border-green-200 bg-green-50 text-success'">{{ translationNotice }}</div>
           <div class="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 shadow-sm">
             <div class="flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3"><div class="flex items-center gap-2 text-sm font-bold text-slate-700"><Icon name="route" :size="17" class="text-primary" /><span class="font-mono">{{ page.path }}</span></div><span class="text-xs font-semibold text-slate-500">{{ page.previewRows?.length ? `本次擷取資料（${page.previewRows.length} 筆）` : '尚無擷取資料' }}</span></div>
-            <CrudView :key="page.id" :page="page" :site="normalizeOrigin(draft.site)" preview />
+            <CrudView :key="page.id" :page="page" :pages="draft.pages" :site="normalizeOrigin(draft.site)" preview @configure-field="openPreviewField" @reorder-field="reorderPreviewField" />
           </div>
           <p class="mt-3 flex items-center gap-1.5 text-xs leading-relaxed text-slate-500"><Icon name="info" :size="15" class="shrink-0" /> 儲存後從原網站的擴充功能開啟新分頁，即可呼叫實際 API。</p>
         </div>
       </main>
       <CrudInspector :key="page.id" :app="draft" :page="page" :initial-tab="initialInspectorTab" :translation-busy="saving || translating" :translation-state="fieldTranslationState" @translate="retranslateField" />
     </div>
+    <Teleport to="body">
+      <div v-if="editingField" class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/40 p-4" @click.self="closePreviewField" @keydown.esc.stop.prevent="closePreviewField">
+        <section ref="fieldDialog" tabindex="-1" role="dialog" aria-modal="true" aria-label="編輯欄位設定" class="flex max-h-[85vh] w-full max-w-sm flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl outline-none">
+          <header class="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+            <div class="min-w-0"><h2 class="text-sm font-bold text-slate-900">編輯欄位</h2><div class="truncate text-xs text-slate-500">{{ editingField.label }}</div></div>
+            <button type="button" class="icon-btn" title="關閉欄位設定" @click="closePreviewField"><Icon name="close" /></button>
+          </header>
+          <div class="min-h-0 overflow-auto p-4">
+            <ColumnSettings v-if="previewField.kind === 'table'" :column="editingField" :pages="draft.pages" :page-id="page.id" :translation-busy="saving || translating" :translation-state="fieldTranslationState" @rename="rememberFieldLabel(draft, $event)" @translate="retranslateField" />
+            <FieldEditor v-else :key="editingField.id" :fields="[editingField]" :edit-fields="previewField.kind === 'form'" :response-columns="responseColumns" :translation-busy="saving || translating" :translation-state="fieldTranslationState" single @rename="rememberFieldLabel(draft, $event)" @translate="retranslateField" />
+          </div>
+          <footer class="flex justify-end border-t border-slate-200 px-4 py-3"><button type="button" class="btn btn-primary" @click="closePreviewField">完成</button></footer>
+        </section>
+      </div>
+    </Teleport>
   </div>
 </template>

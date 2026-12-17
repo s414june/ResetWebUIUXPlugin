@@ -1,12 +1,29 @@
 import { detectDateStyle } from './dates.js';
-import { applySavedFieldLabel, seedFieldLabels } from './field-labels.js';
+import { applySavedFieldLabel, canonicalFieldPath, fieldSourcePath, seedFieldLabels } from './field-labels.js';
 import { canIdentifyRow, formatColumnPath } from './table.js';
-import { createColumn, createField, createPage, hasFilledValue, listEndpoint, normalizeOrigin, operationForMethod, operationLabel, synchronizeListBindings } from './crud.js';
+import { createColumn, createField, createPage, hasFilledValue, listEndpoint, normalizeOrigin, operationForMethod, operationLabel, optionsFor, synchronizeListBindings } from './crud.js';
 
 const blocked = new Set(['__proto__', 'prototype', 'constructor']);
 const MAX_FIELDS = 100;
 const MAX_DEPTH = 7;
+const MAX_OBSERVED_VALUES = 100;
 const safeEntries = (value) => Object.entries(value || {}).filter(([key]) => !blocked.has(key));
+const identifierName = (key) => /^(id|uuid|key|code|no)$/i.test(key) || /(?:Id|ID|_id|No|NO|_no)$/.test(key);
+
+function optionValues(value) {
+  const items = Array.isArray(value) ? value : [value];
+  return [...new Set(items.filter((item) => ['string', 'number', 'boolean'].includes(typeof item)
+    && String(item).trim() && String(item).length <= 256 && !/[|\r\n]/.test(String(item)))
+    .map((item) => String(item).trim()))].slice(0, MAX_OBSERVED_VALUES);
+}
+function observation(value, segments, includeValues) {
+  if (!includeValues || segments.some(privateQueryParameter)) return {};
+  return { observedValues: optionValues(value) };
+}
+function combineObservations(previous, current) {
+  if (!previous?.observedValues && !current?.observedValues) return {};
+  return { observedValues: [...new Set([...(previous?.observedValues || []), ...(current?.observedValues || [])])].slice(-MAX_OBSERVED_VALUES) };
+}
 
 function wireKind(value) {
   return value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
@@ -21,7 +38,7 @@ function fieldType(value) {
   return 'text';
 }
 
-export function describeFields(value) {
+export function describeFields(value, { includeValues = false } = {}) {
   const fields = [];
   function walk(current, segments) {
     if (fields.length >= MAX_FIELDS || segments.length > MAX_DEPTH) return;
@@ -31,7 +48,7 @@ export function describeFields(value) {
     }
     if (segments.length) {
       const type = fieldType(current);
-      fields.push({ segments, type, wireKind: wireKind(current), filled: hasFilledValue(current), booleanStyle: type === 'checkbox' && typeof current === 'string' ? 'string' : undefined, dateStyle: detectDateStyle(current, true) || undefined, itemType: type === 'array' ? (typeof current.find((item) => item != null) || 'string') : undefined });
+      fields.push({ segments, type, wireKind: wireKind(current), filled: hasFilledValue(current), booleanStyle: type === 'checkbox' && typeof current === 'string' ? 'string' : undefined, dateStyle: detectDateStyle(current, true) || undefined, itemType: type === 'array' ? (typeof current.find((item) => item != null) || 'string') : undefined, ...observation(current, segments, includeValues) });
     }
   }
   walk(value, []);
@@ -40,7 +57,7 @@ export function describeFields(value) {
 
 // Unlike request payloads, nested response arrays are display-only schema.
 // Use [] to represent each record in a nested array, without saving samples.
-export function describeResponseFields(value) {
+export function describeResponseFields(value, { includeValues = false } = {}) {
   const fields = new Map();
   function walk(current, segments) {
     if (fields.size >= MAX_FIELDS || segments.length > MAX_DEPTH) return;
@@ -56,9 +73,9 @@ export function describeResponseFields(value) {
     }
     if (segments.length) {
       const key = formatColumnPath(segments);
-      const descriptor = { segments, type: fieldType(current), dateStyle: detectDateStyle(current, true) || undefined };
+      const descriptor = { segments, type: fieldType(current), dateStyle: detectDateStyle(current, true) || undefined, ...observation(current, segments, includeValues) };
       const previous = fields.get(key);
-      if (!previous || (!previous.dateStyle && descriptor.dateStyle)) fields.set(key, descriptor);
+      fields.set(key, { ...(!previous || (!previous.dateStyle && descriptor.dateStyle) ? descriptor : previous), ...combineObservations(previous, descriptor) });
     }
   }
   walk(value, []);
@@ -92,7 +109,7 @@ function previewRows(rows) {
   return samples;
 }
 
-export function describeResponse(value, { includePreview = false } = {}) {
+export function describeResponse(value, { includePreview = false, includeValues = false } = {}) {
   const candidates = [];
   function find(current, path) {
     if (path.length > MAX_DEPTH || !current || typeof current !== 'object') return;
@@ -101,10 +118,12 @@ export function describeResponse(value, { includePreview = false } = {}) {
         const fields = new Map();
         for (const row of current.slice(0, 100)) {
           if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
-          for (const field of describeResponseFields(row)) {
+          for (const field of describeResponseFields(row, { includeValues })) {
             const key = formatColumnPath(field.segments);
             const previous = fields.get(key);
-            if ((!previous && fields.size < MAX_FIELDS) || (previous && !previous.dateStyle && field.dateStyle)) fields.set(key, field);
+            if (previous || fields.size < MAX_FIELDS) {
+              fields.set(key, { ...(!previous || (!previous.dateStyle && field.dateStyle) ? field : previous), ...combineObservations(previous, field) });
+            }
           }
         }
         // If some records had an empty/null array and others had nested
@@ -128,7 +147,7 @@ export function describeResponse(value, { includePreview = false } = {}) {
 
 // A single record is a detail response only when its identifier matches
 // the request. This avoids replacing the list API with a different GET.
-export function describeDetailResponse(value, request) {
+export function describeDetailResponse(value, request, { includeValues = false } = {}) {
   if (request.method !== 'GET') return null;
   const segments = request.path.split('/');
   const objects = [{ value, path: '' }];
@@ -137,14 +156,14 @@ export function describeDetailResponse(value, request) {
     if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
     const entries = safeEntries(record);
     for (const [key, id] of entries) {
-      if (!/^(id|uuid|key|code)$|(?:Id|ID|_id)$/.test(key) || !['string', 'number'].includes(typeof id) || id === '') continue;
+      if (!identifierName(key) || !['string', 'number'].includes(typeof id) || id === '') continue;
       const pathIndex = segments.findLastIndex((segment) => {
         try { return decodeURIComponent(segment) === String(id); } catch { return false; }
       });
       const query = request.query.find((field) =>
-        /^(id|uuid|key|code)$|(?:Id|ID|_id)$/.test(field.segments[0]) && String(field.defaultValue) === String(id));
+        identifierName(field.segments[0]) && String(field.defaultValue) === String(id));
       if (entries.length > 1 && (pathIndex > 0 || query)) {
-        return { path: candidate.path, columns: describeResponseFields(record), pathIndex, queryName: query?.segments[0] };
+        return { path: candidate.path, columns: describeResponseFields(record, { includeValues }), identifierPath: key, pathIndex, queryName: query?.segments[0] };
       }
     }
     if (candidate.path.split('.').length < 3) {
@@ -167,7 +186,7 @@ function privateQueryParameter(name) {
   return /token|password|passwd|secret|authorization|cookie|session|apikey|signature|credential|csrf|xsrf/i.test(name.replace(/[^A-Za-z0-9]/g, ''));
 }
 
-function queryFields(url, captureDefaults = false) {
+function queryFields(url, captureDefaults = false, includeValues = false) {
   const names = [...new Set(url.searchParams.keys())].filter((name) => !blocked.has(name));
   return names.slice(0, MAX_FIELDS).map((name) => {
     const values = url.searchParams.getAll(name);
@@ -178,12 +197,46 @@ function queryFields(url, captureDefaults = false) {
       itemType: 'string',
       filled: values.some(hasFilledValue),
       includeEmpty: values.some((value) => value === ''),
+      ...observation(values, [name], includeValues),
       ...(captureDefaults && !privateQueryParameter(name) && values.every((value) => value.length <= 4096) ? { defaultValue: values.length > 1 ? values : values[0] } : {}),
     };
   });
 }
 
-export function describeRequest(request, postData = request.postData) {
+export function captureDetail(value, maxChars = 24000) {
+  let truncated = false;
+  function redact(current, depth) {
+    if (depth > 10) { truncated = true; return '…'; }
+    if (Array.isArray(current)) {
+      if (current.length > 100) truncated = true;
+      return current.slice(0, 100).map((item) => redact(item, depth + 1));
+    }
+    if (current && typeof current === 'object') {
+      const entries = safeEntries(current);
+      if (entries.length > 100) truncated = true;
+      return Object.fromEntries(entries.slice(0, 100).map(([key, item]) => [
+        key, privateQueryParameter(key) ? '••••••' : redact(item, depth + 1),
+      ]));
+    }
+    if (typeof current === 'string' && current.length > 4096) {
+      truncated = true;
+      return current.slice(0, 4096) + '…';
+    }
+    return current;
+  }
+  const safe = redact(value, 0);
+  const text = JSON.stringify(safe, null, 2) ?? '';
+  return { text: text.length > maxChars ? text.slice(0, maxChars) + '\n…' : text, truncated: truncated || text.length > maxChars };
+}
+
+function queryObject(params) {
+  return Object.fromEntries([...new Set(params.keys())].filter((key) => !blocked.has(key)).map((key) => {
+    const values = params.getAll(key);
+    return [key, values.length > 1 ? values : values[0]];
+  }));
+}
+
+export function describeRequest(request, postData = request.postData, { includeDetails = false } = {}) {
   const url = new URL(request.url);
   const headers = request.headers || {};
   const contentType = Object.entries(headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1] || '';
@@ -191,26 +244,59 @@ export function describeRequest(request, postData = request.postData) {
   let bodyFormat = 'json';
   let bodyRoot = false;
   let unsupportedBody = false;
+  let bodyDetail;
   if (postData) {
     try {
       if (String(contentType).includes('application/x-www-form-urlencoded')) {
         bodyFormat = 'form';
         const form = new URLSearchParams(postData);
-        body = queryFields({ searchParams: form }).map((field) => ({ ...field, wireKind: field.type === 'array' ? 'array' : 'string' }));
+        body = queryFields({ searchParams: form }, false, includeDetails).map((field) => ({ ...field, wireKind: field.type === 'array' ? 'array' : 'string' }));
+        if (includeDetails) bodyDetail = captureDetail(queryObject(form), 16000);
       } else {
         const parsed = JSON.parse(postData);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) body = describeFields(parsed);
+        if (includeDetails) bodyDetail = captureDetail(parsed, 16000);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) body = describeFields(parsed, { includeValues: includeDetails });
         else {
           bodyRoot = true;
-          body = [{ segments: ['body'], type: fieldType(parsed), wireKind: wireKind(parsed), filled: hasFilledValue(parsed), dateStyle: detectDateStyle(parsed, true) || undefined, booleanStyle: parsed === 'true' || parsed === 'false' ? 'string' : undefined, itemType: Array.isArray(parsed) ? typeof parsed.find((item) => item != null) : undefined }];
+          body = [{ segments: ['body'], type: fieldType(parsed), wireKind: wireKind(parsed), filled: hasFilledValue(parsed), dateStyle: detectDateStyle(parsed, true) || undefined, booleanStyle: parsed === 'true' || parsed === 'false' ? 'string' : undefined, itemType: Array.isArray(parsed) ? typeof parsed.find((item) => item != null) : undefined, ...observation(parsed, ['body'], includeDetails) }];
         }
       }
     } catch { unsupportedBody = true; }
   } else if (request.hasPostData) unsupportedBody = true;
   return {
     method: request.method.toUpperCase(), origin: url.origin, path: url.pathname,
-    query: queryFields(url, request.method.toUpperCase() === 'GET'), body, bodyFormat, bodyRoot, unsupportedBody,
+    query: queryFields(url, request.method.toUpperCase() === 'GET', includeDetails), body, bodyFormat, bodyRoot, unsupportedBody,
+    ...(includeDetails ? { requestDetail: { query: captureDetail(queryObject(url.searchParams), 8000), body: bodyDetail, contentType } } : {}),
   };
+}
+
+// Repeated requests with the same shape retain distinct observed values,
+// while the request/response viewer always shows the most recent exchange.
+export function mergeObservedFields(previous = [], current = []) {
+  const byPath = new Map(previous.map((field) => [JSON.stringify(field.segments), field]));
+  return current.map((field) => ({ ...field, ...combineObservations(byPath.get(JSON.stringify(field.segments)), field) }));
+}
+
+function appendDetectedOptions(field, descriptor, mode) {
+  if (mode !== 'merge' || !field.detectOptions || !['select', 'checkboxGroup'].includes(field.type)) return;
+  const path = descriptor.segments;
+  if (path.some(privateQueryParameter)) return;
+  const observed = [...new Set([
+    ...(field.defaultSource === 'capture' ? optionValues(field.defaultValue) : []),
+    ...(descriptor.observedValues || optionValues(descriptor.defaultValue)),
+  ])];
+  const existing = new Set(optionsFor(field).map((option) => option.value));
+  const additions = observed.filter((value) => !existing.has(value));
+  if (additions.length) field.options = [field.options?.trim(), ...additions.map((value) => value + '|' + value)].filter(Boolean).join('\n');
+}
+
+function applyResponseOptions(page, response, mode) {
+  if (mode !== 'merge' || !response?.columns) return;
+  const byPath = new Map(response.columns.map((descriptor) => [canonicalFieldPath(formatColumnPath(descriptor.segments)), descriptor]));
+  for (const field of [...page.searchFields, ...page.formFields]) {
+    const descriptor = byPath.get(canonicalFieldPath(field.dataPath || fieldSourcePath(field)));
+    if (descriptor) appendDetectedOptions(field, descriptor, mode);
+  }
 }
 
 function fieldKey(segments, fields) {
@@ -277,6 +363,7 @@ function mergeField(app, fields, descriptor, source, useRow, operation, mode, en
     field.queryActive = true;
     field.queryIncludeEmpty = descriptor.includeEmpty ?? field.queryIncludeEmpty;
   }
+  appendDetectedOptions(field, descriptor, mode);
   applyCapturedDefaults(field, descriptor, operation, mode);
   applySavedFieldLabel(app, field);
   return field.key;
@@ -317,8 +404,8 @@ function toTemplate(entries) {
 function inferredRowKey(columns) {
   const keys = columns.filter(canIdentifyRow).map((column) => column.key);
   return keys.find((key) => key.toLowerCase() === 'id')
-    || keys.find((key) => /(?:^|\.)(?:uuid|key|code)$/i.test(key))
-    || keys.find((key) => /(?:Id|_id|ID)$/.test(key))
+    || keys.find((key) => /(?:^|\.)(?:uuid|key|code|no)$/i.test(key))
+    || keys.find((key) => identifierName(key))
     || keys[0] || 'id';
 }
 
@@ -352,6 +439,7 @@ export function setRowKey(page, key) {
   for (const operation of ['detail', 'replace', 'update', 'delete']) {
     const api = page.apis[operation];
     if (!api?.captured) continue;
+    if (operation === 'detail' && api.detailIdentifierPath) continue;
     const from = '{{row.' + old + '}}';
     const to = '{{row.' + key + '}}';
     const previousUrl = api.url;
@@ -380,14 +468,23 @@ export function importCapture(app, pageId, capture, { mode = 'merge' } = {}) {
   const api = page.apis[operation];
   if (operation === 'detail') {
     const detail = capture.detailResponse;
+    if (!page.columns.length && detail.columns?.length) {
+      page.columns = detail.columns.map((field) => applySavedFieldLabel(app, {
+        ...createColumn(), key: formatColumnPath(field.segments), type: field.type, dateStyle: field.dateStyle, label: field.segments.at(-1),
+      }));
+      if (!page.columns.some((column) => column.key === page.rowKey && canIdentifyRow(column))) setRowKey(page, inferredRowKey(page.columns));
+    }
+    const detailIdentifierPath = detail.identifierPath && page.columns.some((column) => column.key === detail.identifierPath)
+      ? detail.identifierPath : '';
+    const identityPath = detailIdentifierPath || page.rowKey;
     const segments = capture.path.split('/');
-    if (detail.pathIndex > 0) segments[detail.pathIndex] = '{{row.' + page.rowKey + '}}';
+    if (detail.pathIndex > 0) segments[detail.pathIndex] = '{{row.' + identityPath + '}}';
     const staticQuery = new URLSearchParams();
     const queryBindings = [];
     for (const descriptor of capture.query) {
       const name = descriptor.segments[0];
       if (name === detail.queryName) {
-        queryBindings.push({ name, expression: 'row.' + page.rowKey });
+        queryBindings.push({ name, expression: 'row.' + identityPath });
       } else if (Object.hasOwn(descriptor, 'defaultValue')) {
         for (const value of [].concat(descriptor.defaultValue)) staticQuery.append(name, value);
       }
@@ -396,11 +493,12 @@ export function importCapture(app, pageId, capture, { mode = 'merge' } = {}) {
     const url = (capture.origin === normalizeOrigin(app.site) ? '' : capture.origin) + segments.join('/') + (query ? '?' + query : '');
     Object.assign(api, {
       enabled: true, method: 'GET', url, capturedUrl: url, capturePath: capture.path,
-      captureId: capture.id, captured: true, responsePath: detail.path,
+      captureId: capture.id, captured: true, responsePath: detail.path, detailIdentifierPath,
       credentials: capture.credentials || 'same-origin', credentialCaptured: Boolean(capture.credentials),
       headerNames: capture.headerNames || [], queryBindings,
       autoQuery: false, body: '', omitBody: true,
     });
+    applyResponseOptions(page, detail, mode);
     return page.id;
   }
   const path = mutationPath(capture.path, page, operation);
@@ -497,6 +595,7 @@ export function importCapture(app, pageId, capture, { mode = 'merge' } = {}) {
       if (!page.columns.some((column) => !column.apiInactive && column.key === page.rowKey && canIdentifyRow(column))) setRowKey(page, inferredRowKey(page.columns.filter((column) => !column.apiInactive)));
     }
   }
+  applyResponseOptions(page, capture.response, mode);
   return page.id;
 }
 

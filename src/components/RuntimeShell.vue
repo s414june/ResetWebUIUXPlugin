@@ -1,14 +1,46 @@
 <script setup>
-import { computed, ref } from 'vue';
-import { RouterLink, RouterView, useRoute } from 'vue-router';
+import { computed, nextTick, ref, watch } from 'vue';
+import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import Icon from './Icon.vue';
 import Brand from './Brand.vue';
+import { isJumpValue, resolveJumpTarget } from '../jumps.js';
 
 const props = defineProps({ config: Object, sourceTab: Number });
 const route = useRoute();
+const router = useRouter();
 const collapsed = ref(false);
 const activePage = computed(() => props.config.pages.find((page) => page.id === route.name));
 const error = ref('');
+const main = ref(null);
+const scrollPositions = new Map();
+const jumpContexts = new Map();
+const canGoBack = computed(() => Boolean(route.fullPath && router.options.history.state.back));
+
+function cacheKey(current) {
+  const token = typeof current.query.jump === 'string' ? current.query.jump : '';
+  return String(current.name) + (token ? ':' + token : '');
+}
+function jumpContext(current) {
+  const token = typeof current.query.jump === 'string' ? current.query.jump : '';
+  if (!token) return null;
+  const context = jumpContexts.get(token) || router.options.history.state.resetJump;
+  if (context?.token !== token || context.targetPageId !== current.name) return null;
+  if (!resolveJumpTarget(props.config.pages, context) || !isJumpValue(context.value)) return null;
+  jumpContexts.set(token, context);
+  return context;
+}
+async function jumpTo(choice) {
+  if (!resolveJumpTarget(props.config.pages, choice) || !isJumpValue(choice.value)) return;
+  const token = crypto.randomUUID();
+  const context = { token, targetPageId: choice.targetPageId, target: choice.target, value: choice.value };
+  jumpContexts.set(token, context);
+  await router.push({ name: choice.targetPageId, query: { jump: token }, state: { resetJump: context } });
+}
+watch(() => cacheKey(route), async (key, previous) => {
+  if (main.value && previous) scrollPositions.set(previous, main.value.scrollTop);
+  await nextTick();
+  if (main.value && cacheKey(route) === key) main.value.scrollTop = scrollPositions.get(key) || 0;
+});
 
 async function returnToSite() {
   error.value = '';
@@ -38,6 +70,7 @@ async function returnToSite() {
       <header class="flex h-[70px] shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 sm:px-6">
         <div class="flex min-w-0 items-center gap-3">
           <button type="button" class="icon-btn !size-10 border border-slate-200" :aria-label="collapsed ? '展開選單' : '收合選單'" :aria-expanded="!collapsed" @click="collapsed = !collapsed"><Icon name="menu" :size="22" /></button>
+          <button v-if="canGoBack" type="button" class="btn btn-secondary !px-3" @click="router.back()"><Icon name="chevron" class="rotate-180" :size="16" /> 上一頁</button>
           <div class="hidden truncate text-sm font-bold text-slate-800 sm:block">{{ config.name }}</div>
           <Icon name="chevron" :size="15" class="hidden shrink-0 text-slate-400 sm:block" />
           <div class="min-w-0"><div class="truncate text-sm font-semibold text-slate-700">{{ activePage?.name }}</div><div class="hidden text-xs text-slate-400 sm:block">{{ route.path }}</div></div>
@@ -45,8 +78,12 @@ async function returnToSite() {
         <button class="btn btn-secondary" @click="returnToSite"><Icon name="globe" :size="16" /> 原網站</button>
       </header>
       <p v-if="error" role="alert" class="mx-4 mt-4 rounded-lg bg-red-50 p-3 text-sm text-danger">{{ error }}</p>
-      <main class="min-h-0 flex-1 overflow-auto">
-        <RouterView v-slot="{ Component, route: current }"><component :is="Component" :key="current.name" /></RouterView>
+      <main ref="main" class="min-h-0 flex-1 overflow-auto">
+        <RouterView v-slot="{ Component, route: current }">
+          <KeepAlive>
+            <component :is="Component" :key="cacheKey(current)" :jump-context="jumpContext(current)" @jump="jumpTo" />
+          </KeepAlive>
+        </RouterView>
       </main>
     </div>
   </div>

@@ -1,10 +1,11 @@
-import { describeDetailResponse, describeRequest, describeResponse } from './capture.js';
+import { captureDetail, describeDetailResponse, describeRequest, describeResponse, mergeObservedFields } from './capture.js';
 import { METHODS, normalizeOrigin } from './crud.js';
 import { replayHeaders, replayStorageKey, requestSentCookies } from './replay.js';
 
 const sessions = new Map();
 const MAX_RECORDS = 60;
 const MAX_BYTES = 2_000_000;
+const MAX_CAPTURE_BYTES = 3_000_000;
 const keyFor = (tabId) => 'reset.capture.' + tabId;
 const debuggee = (tabId) => ({ tabId });
 
@@ -69,6 +70,17 @@ function recordKey(record) {
   return [record.method, record.origin, record.path, record.query.map((field) => field.segments[0]).sort().join(','), record.body.map((field) => field.segments.join('.')).sort().join(',')].join('|');
 }
 
+function retainedRecords(records) {
+  let size = 0;
+  const retained = [];
+  for (const record of records.slice(0, MAX_RECORDS)) {
+    size += new TextEncoder().encode(JSON.stringify(record)).length;
+    if (retained.length && size > MAX_CAPTURE_BYTES) break;
+    retained.push(record);
+  }
+  return retained;
+}
+
 async function finish(session, requestId, encodedLength = 0) {
   const pending = session.pending.get(requestId);
   if (!pending) return;
@@ -78,14 +90,20 @@ async function finish(session, requestId, encodedLength = 0) {
   if (!record || !session.active) return;
   let response = null;
   let detailResponse = null;
+  let responseDetail = null;
   if (encodedLength <= MAX_BYTES && pending.status && pending.status !== 204) {
     try {
       const data = await chrome.debugger.sendCommand(debuggee(session.tabId), 'Network.getResponseBody', { requestId });
       if (data.body.length <= MAX_BYTES) {
         const raw = data.base64Encoded ? new TextDecoder().decode(Uint8Array.from(atob(data.body), (char) => char.charCodeAt(0))) : data.body;
-        const parsed = JSON.parse(raw);
-        detailResponse = describeDetailResponse(parsed, record);
-        if (!detailResponse) response = describeResponse(parsed, { includePreview: record.method === 'GET' });
+        try {
+          const parsed = JSON.parse(raw);
+          responseDetail = captureDetail(parsed);
+          detailResponse = describeDetailResponse(parsed, record, { includeValues: true });
+          if (!detailResponse) response = describeResponse(parsed, { includePreview: record.method === 'GET', includeValues: true });
+        } catch {
+          if (pending.mimeType?.startsWith('text/')) responseDetail = captureDetail(raw);
+        }
       }
     } catch { /* Unsupported or unavailable response bodies still expose request schema. */ }
   }
@@ -96,6 +114,8 @@ async function finish(session, requestId, encodedLength = 0) {
   let capturedResponse = response;
   if (response && !response.columns.length && previousResponse?.path === response.path) {
     capturedResponse = { ...response, columns: previousResponse.columns };
+  } else if (response && previousResponse?.path === response.path) {
+    capturedResponse = { ...response, columns: mergeObservedFields(previousResponse.columns, response.columns) };
   } else if (!response && previousResponse) {
     // Preserve known schema after an unsuccessful request, but the imported
     // preview must belong to the current recording.
@@ -103,15 +123,22 @@ async function finish(session, requestId, encodedLength = 0) {
   }
   const entry = {
     ...record,
+    query: mergeObservedFields(previous?.query, record.query),
+    body: mergeObservedFields(previous?.body, record.body),
     id: previous?.id || crypto.randomUUID(),
     status: pending.status || 0,
+    statusText: pending.statusText || '',
     response: capturedResponse,
-    detailResponse: detailResponse || (!response ? previous?.detailResponse : null),
+    detailResponse: detailResponse && previous?.detailResponse?.path === detailResponse.path
+      ? { ...detailResponse, columns: mergeObservedFields(previous.detailResponse.columns, detailResponse.columns) }
+      : detailResponse || (!response ? previous?.detailResponse : null),
+    responseDetail,
+    responseMimeType: pending.mimeType || '',
     capturedAt: Date.now(),
     credentials: record.origin !== session.site && pending.cookieSent ? 'include' : 'same-origin',
     headerNames: Object.keys(pending.headers),
   };
-  session.records = [entry, ...session.records.filter((item) => item.id !== entry.id)].slice(0, MAX_RECORDS);
+  session.records = retainedRecords([entry, ...session.records.filter((item) => item.id !== entry.id)]);
   session.headers[entry.id] = { origin: entry.origin, path: entry.path, method: entry.method, headers: pending.headers, credentials: entry.credentials, capturedAt: entry.capturedAt };
   const retained = new Set(session.records.map((item) => item.id));
   for (const id of Object.keys(session.headers)) if (!retained.has(id)) delete session.headers[id];
@@ -136,7 +163,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
             postData = result.postData;
           } catch { /* Request body may be unavailable. */ }
         }
-        return describeRequest(request, postData);
+        return describeRequest(request, postData, { includeDetails: true });
       } catch { return null; }
     })();
     if (session.pending.size >= 150) session.pending.delete(session.pending.keys().next().value);
@@ -161,6 +188,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     if (pending) {
       pending.isApi ||= ['Fetch', 'XHR'].includes(params.type);
       pending.status = params.response.status;
+      pending.statusText = params.response.statusText;
+      pending.mimeType = params.response.mimeType;
     }
   } else if (method === 'Network.loadingFinished') {
     void finish(session, params.requestId, params.encodedDataLength).catch(() => {});

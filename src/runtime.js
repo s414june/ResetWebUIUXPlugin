@@ -18,7 +18,7 @@ async function start() {
     path: page.path,
     name: page.id,
     component: CrudView,
-    props: { page, site: config.site, requester },
+    props: { page, pages: config.pages, site: config.site, requester },
   }));
   routes.push({ path: '/:pathMatch(.*)*', redirect: config.pages[0].path });
   const router = createRouter({ history: createWebHashHistory(), routes });

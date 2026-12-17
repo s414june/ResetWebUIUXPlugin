@@ -26,6 +26,14 @@ export function createField(fields = []) {
   const key = uniqueKey('field', fields);
   return { id: crypto.randomUUID(), key, dataPath: '', label: '新欄位', type: 'text', defaultValue: '', required: false, options: '' };
 }
+export function moveFieldById(fields, fromId, toId) {
+  const from = fields.findIndex((field) => field.id === fromId);
+  const to = fields.findIndex((field) => field.id === toId);
+  if (from < 0 || to < 0 || from === to) return false;
+  const [field] = fields.splice(from, 1);
+  fields.splice(to, 0, field);
+  return true;
+}
 export function createColumn(columns = []) {
   return { id: crypto.randomUUID(), key: uniqueKey('column', columns), label: '新欄位' };
 }
@@ -313,11 +321,12 @@ export function mutationFormForApi(fields, values, row, originalValues, { fullUp
   for (const field of fields) {
     const key = field.key;
     const raw = row ? readPath(row, field.dataPath || field.key) : undefined;
-    const changed = !row || JSON.stringify(values[key]) !== JSON.stringify(originalValues?.[key]);
+    const changed = !row || (!field.readOnly && JSON.stringify(values[key]) !== JSON.stringify(originalValues?.[key]));
     if (fullUpdate && raw === undefined && !changed && field.required && !hasFilledValue(field.defaultValue)) {
       throw new Error('完整更新缺少「' + field.label + '」的原始資料，請填寫此欄位或匯入原網站的明細 GET API。');
     }
-    const value = !changed && raw !== undefined ? raw : formForApi([field], values)[key];
+    const submitted = field.readOnly ? initialValues([field], row) : values;
+    const value = !changed && raw !== undefined ? raw : formForApi([field], submitted)[key];
     result[key] = valueForWire(field, value, raw);
   }
   return result;
@@ -440,7 +449,7 @@ export function validateApp(app, { requireSite = true } = {}) {
       for (const field of fields) {
         if (!field.label.trim() || !validKey(field.key) || seen.has(field.key)) return `${page.name}：欄位名稱或識別碼無效、重複`;
         seen.add(field.key);
-        if (!field.hidden && ['select', 'checkboxGroup'].includes(field.type) && !optionsFor(field).length) return `請替「${field.label}」設定選項`;
+        if (!field.hidden && !field.detectOptions && ['select', 'checkboxGroup'].includes(field.type) && !optionsFor(field).length) return `請替「${field.label}」設定選項`;
       }
     }
     for (const [operation, label] of OPERATIONS) {
