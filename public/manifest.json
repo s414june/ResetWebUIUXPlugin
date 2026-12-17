@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Reset · 自訂網站後台",
+  "version": "0.1.0",
+  "description": "為既有網站設計可自訂路由、欄位與 API 的 CRUD 管理介面。",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "debugger"
+  ],
+  "action": {
+    "default_title": "Reset · 自訂網站後台",
+    "default_popup": "popup.html"
+  },
+  "options_page": "index.html",
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ]
+}

@@ -1,0 +1,33 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #2563eb;
+  --color-primary-50: #eff6ff;
+  --color-primary-100: #dbeafe;
+  --color-primary-700: #1d4ed8;
+  --color-success: #15803d;
+  --color-warning: #b45309;
+  --color-danger: #dc2626;
+  --font-sans: "Inter", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+}
+
+@layer base {
+  :root, :host { font-family: var(--font-sans); color: #182235; font-size: 16px; }
+  body { margin: 0; background: #f6f8fb; }
+  button:not(:disabled) { cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: .5; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+  input[type="checkbox"], input[type="radio"] { accent-color: var(--color-primary); }
+}
+
+@layer components {
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-lg border border-transparent px-3.5 py-2 text-sm font-semibold transition-colors whitespace-nowrap; }
+  .btn-primary { @apply bg-primary text-white hover:bg-primary-700; }
+  .btn-secondary { @apply border-slate-200 bg-white text-slate-700 hover:bg-slate-50; }
+  .btn-ghost { @apply text-slate-600 hover:bg-slate-100; }
+  .field { @apply w-full min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 focus:border-blue-400 focus:outline-none; }
+  .label { @apply mb-1.5 block text-xs font-semibold text-slate-600; }
+  .panel { @apply rounded-xl border border-slate-200 bg-white; }
+  .muted { @apply text-xs leading-relaxed text-slate-500; }
+  .icon-btn { @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-800; }
+}
